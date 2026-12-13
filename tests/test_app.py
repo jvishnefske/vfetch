@@ -152,3 +152,40 @@ def test_trace_socket_accepts_batched_events_without_dropping_connection():
         ]})
         client.post("/api/trace/log-me/start")
         assert ws.receive_json() == {"type": "control", "command": "start"}
+
+
+def test_rewrite_m3u8_unterminated_uri_attribute_is_proxied_not_500():
+    """REGRESSION (fuzz): an unterminated URI=" used to raise ValueError."""
+    body = '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin\nseg.ts'
+    out = main._rewrite_m3u8(body, "https://cdn.test/hls/x.m3u8")
+    key_line, seg_line = out.split("\n")[1:]
+    assert key_line == (
+        '#EXT-X-KEY:METHOD=AES-128,URI="'
+        + main._proxy_url("https://cdn.test/hls/key.bin") + '"'
+    )
+    assert seg_line == main._proxy_url("https://cdn.test/hls/seg.ts")
+
+
+def test_rewrite_m3u8_proxies_every_uri_attribute_on_a_line():
+    body = '#EXT-X-DATERANGE:ID="a",X-ASSET-URI="ad.m3u8",URI="b.m3u8"'
+    out = main._rewrite_m3u8(body, "https://cdn.test/p/")
+    assert 'X-ASSET-URI="' + main._proxy_url("https://cdn.test/p/ad.m3u8") in out
+    assert ',URI="' + main._proxy_url("https://cdn.test/p/b.m3u8") in out
+
+
+def test_rewrite_m3u8_drops_unresolvable_uris():
+    """REGRESSION (fuzz): a malformed IPv6 authority made urljoin raise."""
+    body = '#EXT-X-MAP:URI="http://[::1/init.mp4"\nhttp://[::1/seg.ts\nok.ts'
+    out = main._rewrite_m3u8(body, "https://cdn.test/")
+    assert out.split("\n") == [
+        '#EXT-X-MAP:URI=""',
+        main._proxy_url("https://cdn.test/ok.ts"),
+    ]
+
+
+def test_malformed_ipv6_url_is_400_not_500():
+    """REGRESSION (fuzz): urlparse raised ValueError -> unhandled 500."""
+    for route in ("/api/resolve", "/api/recommend", "/api/links",
+                  "/api/discover", "/api/proxy"):
+        r = client.get(route, params={"url": "http://[::1"})
+        assert r.status_code == 400, route

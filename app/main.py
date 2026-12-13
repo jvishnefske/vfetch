@@ -89,6 +89,23 @@ def _normalize_url(url: str) -> str:
     return url
 
 
+def _http_url(url: str) -> str:
+    """Normalise `url` and require an http(s) scheme, else raise HTTP 400.
+
+    urlparse() itself raises ValueError on malformed authorities (e.g. an
+    unterminated IPv6 literal such as ``http://[::1``); that is the client's
+    mistake, so it is reported as a 400 rather than escaping as a 500.
+    """
+    url = _normalize_url(url)
+    try:
+        scheme = urlparse(url).scheme
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"invalid url: {exc}") from exc
+    if scheme not in ("http", "https"):
+        raise HTTPException(status_code=400, detail="url must be http(s)")
+    return url
+
+
 def _proxy_url(target: str) -> str:
     return "/api/proxy?url=" + quote(target, safe="")
 
@@ -101,9 +118,38 @@ def _looks_like_manifest(url: str, content_type: str) -> bool:
     return path.endswith(_MANIFEST_EXTS)
 
 
+# A quoted URI-valued attribute in an m3u8 tag line: URI="..." (KEY, MAP,
+# MEDIA, I-FRAME-STREAM-INF, ...) and *-URI="..." variants such as
+# EXT-X-DATERANGE's X-ASSET-URI. The closing quote is optional so a truncated
+# attribute is still captured (and proxied) instead of crashing the rewrite.
+_URI_ATTR_RE = re.compile(r'URI="([^"]*)("?)')
+
+
+def _proxied_or_none(base_url: str, ref: str) -> str | None:
+    """Proxy URL for `ref` resolved against `base_url`; None if unresolvable."""
+    try:
+        absolute = urljoin(base_url, ref)
+    except ValueError:  # e.g. a malformed IPv6 authority in an untrusted ref
+        return None
+    return _proxy_url(absolute)
+
+
+def _rewrite_tag_uris(tag_line: str, base_url: str) -> str:
+    """Proxy every URI="..." attribute of one m3u8 tag line."""
+    def _sub(m: re.Match) -> str:
+        proxied = _proxied_or_none(base_url, m.group(1))
+        return f'URI="{proxied or ""}"'
+    return _URI_ATTR_RE.sub(_sub, tag_line)
+
+
 def _rewrite_m3u8(body: str, base_url: str) -> str:
     """Rewrite every URI in an m3u8 playlist to go back through our proxy so
-    nested playlists, media segments and EXT-X-KEY/MAP all stay same-origin."""
+    nested playlists, media segments and EXT-X-KEY/MAP all stay same-origin.
+
+    The playlist is untrusted upstream content. A URI that cannot be resolved
+    is dropped (a bare line is removed, an attribute is emptied) rather than
+    passed through un-proxied, so nothing in the output points off-origin.
+    """
     out_lines = []
     for line in body.splitlines():
         stripped = line.strip()
@@ -111,17 +157,15 @@ def _rewrite_m3u8(body: str, base_url: str) -> str:
             out_lines.append(line)
             continue
         if stripped.startswith("#"):
-            # Tag lines may embed a URI="..." attribute (KEY, MAP, MEDIA, ...).
+            # Tag lines may embed URI="..." attributes (KEY, MAP, MEDIA, ...).
             if 'URI="' in stripped:
-                pre, rest = stripped.split('URI="', 1)
-                uri, post = rest.split('"', 1)
-                absolute = urljoin(base_url, uri)
-                line = f'{pre}URI="{_proxy_url(absolute)}"{post}'
+                line = _rewrite_tag_uris(stripped, base_url)
             out_lines.append(line)
             continue
         # A bare URI line (segment or variant playlist).
-        absolute = urljoin(base_url, stripped)
-        out_lines.append(_proxy_url(absolute))
+        proxied = _proxied_or_none(base_url, stripped)
+        if proxied is not None:
+            out_lines.append(proxied)
     return "\n".join(out_lines)
 
 
@@ -153,9 +197,7 @@ async def health() -> dict:
 
 @app.get("/api/resolve", response_model=models.ResolveResponse)
 async def resolve(url: str = Query(..., description="Page URL to resolve")) -> dict:
-    url = _normalize_url(url)
-    if urlparse(url).scheme not in ("http", "https"):
-        raise HTTPException(status_code=400, detail="url must be http(s)")
+    url = _http_url(url)
     try:
         data = await ytdlp_service.resolve(url)
     except Exception as exc:  # yt-dlp raises a wide variety of error types
@@ -211,9 +253,7 @@ async def recommend(
 ) -> dict:
     """Recommend pages from the same domain: ~3/4 via FTS5 similarity, ~1/4
     random. Also probabilistically evicts one cached row (p = rows/1000)."""
-    url = _normalize_url(url)
-    if urlparse(url).scheme not in ("http", "https"):
-        raise HTTPException(status_code=400, detail="url must be http(s)")
+    url = _http_url(url)
     return await asyncio.to_thread(rec.recommend, url, title, description, n)
 
 
@@ -222,9 +262,7 @@ async def links(url: str = Query(..., description="Page URL to list linked video
     """Fast, flat list of videos linked from the URL (playlist/channel entries),
     with no player resolution — so the UI can show links without waiting on the
     slower /api/resolve. Linked entries are cached for the recommender."""
-    url = _normalize_url(url)
-    if urlparse(url).scheme not in ("http", "https"):
-        raise HTTPException(status_code=400, detail="url must be http(s)")
+    url = _http_url(url)
     try:
         data = await ytdlp_service.links(url)
     except Exception as exc:
@@ -257,9 +295,7 @@ async def discover(
     (rich) links are sorted to the front. Links are parsed, filtered and ranked
     over the whole page first; the `limit` is applied only to the ranked result,
     so good main-content links are never dropped by a document-order cap."""
-    url = _normalize_url(url)
-    if urlparse(url).scheme not in ("http", "https"):
-        raise HTTPException(status_code=400, detail="url must be http(s)")
+    url = _http_url(url)
     try:
         html = await discovery.fetch_html(url)
     except Exception as exc:
@@ -318,8 +354,13 @@ async def discover(
 
 @app.get("/api/proxy")
 async def proxy(request: Request, url: str = Query(...)) -> Response:
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
+    # No scheme defaulting here: proxied URLs always come from our own rewrite
+    # and resolve output, which are absolute.
+    try:
+        scheme = urlparse(url).scheme
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"invalid url: {exc}") from exc
+    if scheme not in ("http", "https"):
         raise HTTPException(status_code=400, detail="url must be http(s)")
 
     fwd_headers = {

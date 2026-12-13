@@ -60,6 +60,21 @@ async def fetch_html(url: str) -> str:
         return resp.text[:_MAX_BYTES]
 
 
+def _http_absolute(base_url: str, ref: str) -> Optional[str]:
+    """`ref` resolved against `base_url` if the result is http(s), else None.
+
+    Scraped attribute values are untrusted page content; urljoin/urlparse raise
+    ValueError on malformed authorities (e.g. ``http://[::1``), which simply
+    means "not a usable link" here rather than a failed scrape.
+    """
+    try:
+        absolute = urljoin(base_url, ref)
+        scheme = urlparse(absolute).scheme
+    except ValueError:
+        return None
+    return absolute if scheme in ("http", "https") else None
+
+
 def _img_src(img, base_url: str) -> Optional[str]:
     """Best http(s) image URL from an <img> (handles common lazy-load attrs).
 
@@ -80,8 +95,7 @@ def _img_src(img, base_url: str) -> Optional[str]:
     src = src.strip()
     if src.lower().startswith("data:"):  # skip inline base64 blobs
         return None
-    absolute = urljoin(base_url, src)
-    return absolute if urlparse(absolute).scheme in ("http", "https") else None
+    return _http_absolute(base_url, src)
 
 
 def _resolve_href(a, base_url: str) -> Optional[str]:
@@ -96,8 +110,8 @@ def _resolve_href(a, base_url: str) -> Optional[str]:
                 break
     if not cand:
         return None
-    absolute = urljoin(base_url, cand).split("#", 1)[0]
-    return absolute if urlparse(absolute).scheme in ("http", "https") else None
+    absolute = _http_absolute(base_url, cand)
+    return absolute.split("#", 1)[0] if absolute else None
 
 
 def extract_links(html: str, base_url: str) -> List[Dict[str, Optional[str]]]:

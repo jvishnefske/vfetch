@@ -72,3 +72,15 @@ def test_eviction_probability(monkeypatch):
     before = r.stats()["total_rows"]
     r.recommend("https://e.com/seed", "t", "body", n=4)
     assert r.stats()["total_rows"] == before
+
+
+def test_domain_of_malformed_url_is_empty_not_an_exception():
+    """REGRESSION (fuzz): urlparse(...).hostname raised on 'http://[::1'."""
+    assert Recommender._domain("http://[::1") == ""
+
+
+def test_match_query_is_accepted_by_fts5():
+    r = Recommender(":memory:")
+    q = Recommender._match_query('NEAR(a b) "x" * ^col:y AND OR not')
+    assert q == '"near" OR "col" OR "and" OR "or" OR "not"'
+    r.conn.execute("SELECT count(*) FROM pages WHERE pages MATCH ?", (q,))

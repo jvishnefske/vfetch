@@ -95,7 +95,10 @@ class Recommender:
         within the same site and we never cross e.g. reddit.com <-> youtube.com.
         (Naive for multi-part TLDs like .co.uk, but good enough for grouping.)
         """
-        host = (urlparse(url).hostname or "").lower()
+        try:
+            host = (urlparse(url).hostname or "").lower()
+        except ValueError:  # malformed authority, e.g. "http://[::1"
+            return ""
         parts = host.split(".")
         return ".".join(parts[-2:]) if len(parts) >= 2 else host
 

@@ -122,3 +122,12 @@ def test_discover_scrapes_without_calling_ytdlp(monkeypatch):
     assert by["https://disco.test/text"]["rich"] is False
     assert by["https://disco.test/text"]["cached"] is False
     assert by["https://disco.test/text"]["thumbnail"] is None
+
+
+def test_extract_links_skips_malformed_ipv6_hrefs_and_images():
+    """REGRESSION (fuzz): urljoin raised ValueError on http://[::1 and the
+    whole scrape failed."""
+    html = ('<a href="http://[::1/x"><img src="http://[::1/i.jpg"></a>'
+            '<a href="/ok">ok</a>')
+    links = discovery.extract_links(html, "https://site.test/")
+    assert [l["url"] for l in links] == ["https://site.test/ok"]
