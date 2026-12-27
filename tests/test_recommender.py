@@ -1,5 +1,8 @@
 """Recommender invariants: same-domain only, 3/4-1/4 split, FTS ranking,
 and the p = total_rows/1000 eviction."""
+import atexit
+import os
+import shutil
 import tempfile
 
 import app.recommender as rmod
@@ -7,7 +10,11 @@ from app.recommender import Recommender
 
 
 def _fresh() -> Recommender:
-    return Recommender(tempfile.mktemp(suffix="-rec-test.db"))
+    # Each Recommender gets its own private (0700) mkdtemp directory; the
+    # deprecated tempfile.mktemp only returned a name another process could take.
+    db_dir = tempfile.mkdtemp(prefix="rec-test-")
+    atexit.register(shutil.rmtree, db_dir, ignore_errors=True)
+    return Recommender(os.path.join(db_dir, "rec-test.db"))
 
 
 def test_domain_extraction():
